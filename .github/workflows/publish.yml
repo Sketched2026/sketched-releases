@@ -1,0 +1,113 @@
+# Publishes a release from this repository's own workflow, so the public
+# release page names the GitHub Actions bot, not a person.
+#
+# The release script uploads a draft. This workflow copies that draft (or an
+# already published release with the same tag) into a fresh release, publishes
+# it, and removes the original. The tag and every file name stay the same, so
+# download and update links keep working.
+name: Publish release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to publish, for example v0.2.3
+        required: true
+      latest:
+        description: Mark it as the latest release
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          LATEST: ${{ inputs.latest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Tag has characters that are not allowed: $TAG"; exit 1
+          fi
+          api() { gh api -H "X-GitHub-Api-Version: 2022-11-28" "$@"; }
+
+          # The release (draft or published) to copy. Exactly one must match.
+          api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq "[.[] | select(.tag_name == \"$TAG\")]" | jq -s 'add' > matches.json
+          count=$(jq 'length' matches.json)
+          if [ "$count" -ne 1 ]; then
+            echo "Expected one release for $TAG, found $count"; exit 1
+          fi
+          jq '.[0]' matches.json > source.json
+          src_id=$(jq -r '.id' source.json)
+          name=$(jq -r '.name // ""' source.json)
+          prerelease=$(jq -r '.prerelease' source.json)
+          target=$(jq -r '.target_commitish' source.json)
+          jq -r '.body // ""' source.json > notes.md
+          if [ "$(jq -r '.author.login' source.json)" = "github-actions[bot]" ] && [ "$(jq -r '.draft' source.json)" = "false" ]; then
+            echo "$TAG is already published by this workflow."; exit 0
+          fi
+
+          # Copy every file.
+          mkdir assets
+          jq -c '.assets[]' source.json > assets.jsonl
+          while read -r asset; do
+            id=$(jq -r '.id' <<<"$asset"); file=$(jq -r '.name' <<<"$asset")
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+              -o "assets/$file" "https://api.github.com/repos/$REPO/releases/assets/$id"
+            want=$(jq -r '.size' <<<"$asset"); got=$(stat -c %s "assets/$file")
+            [ "$want" = "$got" ] || { echo "Size mismatch for $file"; exit 1; }
+          done < assets.jsonl
+          files=$(wc -l < assets.jsonl | tr -d ' ')
+          echo "Copied $files files."
+
+          create_draft() {
+            jq -n --arg tag "$TAG" --arg name "$name" --arg target "$target" \
+              --rawfile body notes.md --argjson pre "$prerelease" \
+              '{tag_name:$tag, target_commitish:$target, name:$name, body:$body, draft:true, prerelease:$pre}' \
+              | api -X POST "repos/$REPO/releases" --input - --jq '.id'
+          }
+          upload_all() {
+            while read -r asset; do
+              file=$(jq -r '.name' <<<"$asset"); label=$(jq -r '.label // ""' <<<"$asset")
+              url="https://uploads.github.com/repos/$REPO/releases/$1/assets?name=$(jq -rn --arg v "$file" '$v|@uri')"
+              [ -n "$label" ] && url="$url&label=$(jq -rn --arg v "$label" '$v|@uri')"
+              curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Content-Type: application/octet-stream" --data-binary "@assets/$file" "$url" > /dev/null
+            done < assets.jsonl
+          }
+
+          # Prefer building the new release as a draft beside the old one, so
+          # the swap is only a delete and a publish.
+          if new_id=$(create_draft 2>err.txt); then
+            upload_all "$new_id"
+            api -X DELETE "repos/$REPO/releases/$src_id"
+          else
+            echo "Could not draft beside the original ($(cat err.txt)); replacing it instead."
+            api -X DELETE "repos/$REPO/releases/$src_id"
+            new_id=$(create_draft)
+            upload_all "$new_id"
+          fi
+
+          make_latest=false
+          if [ "$LATEST" = "true" ] && [ "$prerelease" = "false" ]; then make_latest=true; fi
+          jq -n --arg latest "$make_latest" '{draft:false, make_latest:$latest}' \
+            | api -X PATCH "repos/$REPO/releases/$new_id" --input - > /dev/null
+
+          # Check the result.
+          api "repos/$REPO/releases/tags/$TAG" > done.json
+          author=$(jq -r '.author.login' done.json); n=$(jq '.assets | length' done.json)
+          echo "Published $TAG by $author with $n files."
+          [ "$n" = "$files" ] || { echo "File count changed"; exit 1; }
